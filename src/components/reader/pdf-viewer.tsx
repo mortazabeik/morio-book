@@ -275,97 +275,7 @@ export function PdfViewer({
 
       const textContent = await pdfPage.getTextContent();
       if (cancelled) return;
-      const pageText = textContent.items
-        .map((item) => ("str" in item && typeof item.str === "string" ? item.str : ""))
-        .join(" ")
-        .replace(/\s+/g, " ")
-        .trim();
-      onPageTextRef.current?.(pageText);
-      onTextItemsRef.current?.(
-        textContent.items
-          .map((item) => ("str" in item && typeof item.str === "string" ? item.str : ""))
-          .filter(Boolean),
-      );
       onPageImage?.(canvas.toDataURL("image/png"), viewport.width, viewport.height, page);
-      const blocks: TextBlock[] = [];
-      let pendingLineBreak = false;
-      for (const item of textContent.items) {
-        const hasText = "str" in item && typeof item.str === "string" && Boolean(item.str.trim());
-        if (!hasText) {
-          pendingLineBreak ||= "hasEOL" in item && item.hasEOL === true;
-          continue;
-        }
-        const style = textContent.styles[item.fontName];
-        const [, , , scaleY, x, y] = item.transform;
-        const fontSize = Math.max(8, Math.abs(scaleY));
-        const itemBottom = y - (item.height || Math.abs(scaleY));
-        const itemRight = x + item.width;
-        const points = [
-          viewport.convertToViewportPoint(x, itemBottom),
-          viewport.convertToViewportPoint(itemRight, itemBottom),
-          viewport.convertToViewportPoint(x, y),
-          viewport.convertToViewportPoint(itemRight, y),
-        ];
-        const xs = points.map(([pointX]) => pointX);
-        const ys = points.map(([, pointY]) => pointY);
-        const left = Math.min(...xs);
-        const top = Math.min(...ys);
-        const right = Math.max(...xs);
-        const bottom = Math.max(...ys);
-        const rect = {
-          left,
-          top,
-          width: right - left,
-          height: Math.max(bottom - top, fontSize * 1.25),
-        };
-        const signature = `${item.fontName}:${Math.round(fontSize)}:${style?.fontFamily ?? "sans-serif"}`;
-        const previous = blocks[blocks.length - 1];
-        const currentSignature = `${item.fontName}:${style?.fontFamily ?? "sans-serif"}:${Math.round(fontSize)}`;
-        const styleMatches = previous?.paragraphSignature === currentSignature;
-        const paragraphBoundary = Boolean(previous && !styleMatches && pendingLineBreak);
-        const sameParagraph = previous && !paragraphBoundary;
-        if (sameParagraph) {
-          previous.text = `${previous.text} ${item.str}`.replace(/\s+/g, " ").trim();
-          const previousRight = previous.rect.left + previous.rect.width;
-          const previousBottom = previous.rect.top + previous.rect.height;
-          const currentRight = rect.left + rect.width;
-          const currentBottom = rect.top + rect.height;
-          const mergedLeft = Math.min(previous.rect.left, rect.left);
-          const mergedTop = Math.min(previous.rect.top, rect.top);
-          previous.rect = {
-            left: mergedLeft,
-            top: mergedTop,
-            width: Math.max(previousRight, currentRight) - mergedLeft,
-            height: Math.max(previousBottom, currentBottom) - mergedTop,
-          };
-          previous.parts ??= [{ text: previous.text, rect: previous.rect }];
-          const lastPart = previous.parts.at(-1);
-          if (pendingLineBreak || !lastPart) {
-            previous.parts.push({ text: item.str.trim(), rect });
-          } else {
-            lastPart.text = `${lastPart.text} ${item.str}`.replace(/\s+/g, " ").trim();
-            const right = Math.max(lastPart.rect.left + lastPart.rect.width, rect.left + rect.width);
-            const bottom = Math.max(lastPart.rect.top + lastPart.rect.height, rect.top + rect.height);
-            const left = Math.min(lastPart.rect.left, rect.left);
-            const top = Math.min(lastPart.rect.top, rect.top);
-            lastPart.rect = { left, top, width: right - left, height: bottom - top };
-          }
-        } else {
-          blocks.push({
-            text: item.str.trim(),
-            rect,
-            parts: [{ text: item.str.trim(), rect }],
-            paragraphSignature: currentSignature,
-            fontSize,
-            fontFamily: style?.fontFamily ?? "sans-serif",
-            fontWeight: "400",
-            fontStyle: "normal",
-            color: "currentColor",
-          });
-        }
-        pendingLineBreak = "hasEOL" in item && item.hasEOL === true;
-      }
-      onTextBlocksRef.current?.(blocks, page);
       textLayerDiv.innerHTML = "";
       textLayerDiv.style.width = `${viewport.width}px`;
       textLayerDiv.style.height = `${viewport.height}px`;
@@ -375,9 +285,70 @@ export function PdfViewer({
         viewport,
       });
       await textLayer.render();
-      if (!cancelled) {
-        setStatus("ready");
+      if (cancelled) return;
+
+      const pageBounds = pageEl.getBoundingClientRect();
+      const coordinateScaleX = pageBounds.width / Math.max(viewport.width, 1);
+      const coordinateScaleY = pageBounds.height / Math.max(viewport.height, 1);
+      const renderedLines = Array.from(textLayerDiv.querySelectorAll<HTMLSpanElement>("span"))
+        .filter((span) => (span.style.left || span.style.top) && Boolean(span.textContent?.trim()))
+        .map((span) => {
+          const text = (span.textContent ?? "").replace(/\s+/g, " ").trim();
+          const bounds = span.getBoundingClientRect();
+          const style = getComputedStyle(span);
+          const rect = {
+            left: (bounds.left - pageBounds.left) / coordinateScaleX,
+            top: (bounds.top - pageBounds.top) / coordinateScaleY,
+            width: bounds.width / coordinateScaleX,
+            height: bounds.height / coordinateScaleY,
+          };
+          return {
+            text,
+            rect,
+            fontSize: Math.max(4, Number.parseFloat(style.fontSize) || 8),
+            fontFamily: style.fontFamily || "sans-serif",
+            fontWeight: style.fontWeight || "400",
+            fontStyle: style.fontStyle || "normal",
+          };
+        })
+        .filter((line) => line.text);
+
+      const blocks: TextBlock[] = [];
+      for (const line of renderedLines) {
+        const previous = blocks.at(-1);
+        const previousPart = previous?.parts?.at(-1);
+        const sameRow = Boolean(previousPart && Math.abs(line.rect.top - previousPart.rect.top) <= Math.min(line.rect.height, previousPart.rect.height) * 0.25);
+        const gap = previous ? line.rect.top - (previous.rect.top + previous.rect.height) : 0;
+        const paragraphBreak = Boolean(previous && !sameRow && gap > Math.max(previous.fontSize * 0.85, 6));
+
+        if (!previous || paragraphBreak) {
+          blocks.push({
+            text: line.text,
+            rect: line.rect,
+            parts: [{ text: line.text, rect: line.rect, fontSize: line.fontSize }],
+            paragraphSignature: `text-layer-${page}-${blocks.length}`,
+            fontSize: line.fontSize,
+            fontFamily: line.fontFamily,
+            fontWeight: line.fontWeight,
+            fontStyle: line.fontStyle,
+            color: "currentColor",
+          });
+          continue;
+        }
+
+        previous.text = `${previous.text} ${line.text}`.replace(/\s+/g, " ").trim();
+        previous.parts?.push({ text: line.text, rect: line.rect, fontSize: line.fontSize });
+        const left = Math.min(previous.rect.left, line.rect.left);
+        const top = Math.min(previous.rect.top, line.rect.top);
+        const right = Math.max(previous.rect.left + previous.rect.width, line.rect.left + line.rect.width);
+        const bottom = Math.max(previous.rect.top + previous.rect.height, line.rect.top + line.rect.height);
+        previous.rect = { left, top, width: right - left, height: bottom - top };
       }
+
+      onPageTextRef.current?.(renderedLines.map((line) => line.text).join(" ").replace(/\s+/g, " ").trim());
+      onTextItemsRef.current?.(renderedLines.map((line) => line.text));
+      onTextBlocksRef.current?.(blocks, page);
+      setStatus("ready");
     }
 
     void renderPage(loaded);
