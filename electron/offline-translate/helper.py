@@ -12,6 +12,8 @@ def emit(payload):
 
 
 def main():
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser()
     parser.add_argument("--models", required=True)
     args = parser.parse_args()

@@ -35,36 +35,6 @@ export type TextBlock = {
   color: string;
 };
 
-function fitTranslationFontSize(
-  span: HTMLSpanElement,
-  text: string,
-  sourceSize: number,
-  boxWidth: number,
-  boxHeight: number,
-) {
-  const context = document.createElement("canvas").getContext("2d");
-  if (!context) return sourceSize;
-
-  const computed = getComputedStyle(span);
-  context.font = `${computed.fontWeight} ${sourceSize}px Vazirmatn, sans-serif`;
-  context.direction = /[\u0590-\u08ff]/u.test(text) ? "rtl" : "ltr";
-  const measuredWidth = Math.max(context.measureText(text).width, 1);
-  const widthFit = boxWidth / measuredWidth;
-  const heightFit = boxHeight / Math.max(sourceSize * 1.15, 1);
-  return Math.max(4, sourceSize * Math.min(1, widthFit, heightFit));
-}
-
-function shrinkTranslationToBox(span: HTMLSpanElement, maximumFontSize: number) {
-  span.style.fontSize = `${maximumFontSize}px`;
-  for (let attempt = 0; attempt < 10; attempt += 1) {
-    const widthRatio = span.clientWidth / Math.max(span.scrollWidth, 1);
-    const heightRatio = span.clientHeight / Math.max(span.scrollHeight, 1);
-    if (widthRatio >= 1 && heightRatio >= 1) return;
-    const currentSize = Number.parseFloat(getComputedStyle(span).fontSize) || 4;
-    span.style.fontSize = `${Math.max(4, currentSize * Math.min(widthRatio, heightRatio) * 0.96)}px`;
-  }
-}
-
 type PdfViewerProps = {
   source: string | ArrayBuffer | null;
   page: number;
@@ -366,7 +336,7 @@ export function PdfViewer({
 
     const normalize = (text: string) => text.replace(/\s+/g, " ").trim().toLocaleLowerCase();
     const spans = Array.from(layer.querySelectorAll<HTMLSpanElement>("span"))
-      .filter((span) => (span.style.left || span.style.top) && Boolean(span.textContent?.trim()));
+      .filter((span) => (span.style.left || span.style.top) && Boolean(span.textContent));
     const used = new Set<HTMLSpanElement>();
     const pageBox = pageRef.current?.getBoundingClientRect();
     const scale = pageBox && pageSize.width > 0 ? pageBox.width / pageSize.width : 1;
@@ -437,7 +407,22 @@ export function PdfViewer({
       if (!block.translation.trim()) continue;
       const sourceText = normalize(block.text);
       let span = spans.find((candidate) => !used.has(candidate) && normalize(candidate.textContent ?? "") === sourceText);
-      if (!span && pageBox) {
+      let matchingSpans: HTMLSpanElement[] = [];
+      if (pageBox) {
+        matchingSpans = spans.filter((candidate) => {
+          if (used.has(candidate)) return false;
+          const bounds = candidate.getBoundingClientRect();
+          const left = (bounds.left - pageBox.left) / scale;
+          const top = (bounds.top - pageBox.top) / scale;
+          const right = left + bounds.width / scale;
+          const bottom = top + bounds.height / scale;
+          const overlapX = Math.min(right, block.rect.left + block.rect.width) - Math.max(left, block.rect.left);
+          const overlapY = Math.min(bottom, block.rect.top + block.rect.height) - Math.max(top, block.rect.top);
+          return overlapX > 0.5 && overlapY > 0.5;
+        });
+      }
+      if (span && !matchingSpans.includes(span)) matchingSpans.unshift(span);
+      if (!matchingSpans.length && pageBox) {
         let nearestDistance = Number.POSITIVE_INFINITY;
         for (const candidate of spans) {
           if (used.has(candidate)) continue;
@@ -450,68 +435,143 @@ export function PdfViewer({
             span = candidate;
           }
         }
+        if (span) matchingSpans = [span];
       }
-      if (!span) continue;
+      if (!matchingSpans.length) continue;
 
-      used.add(span);
-      const bounds = span.getBoundingClientRect();
-      const originalStyle = getComputedStyle(span);
-      const transform = originalStyle.transform === "none" ? null : new DOMMatrixReadOnly(originalStyle.transform);
-      const transformScaleX = transform ? Math.hypot(transform.a, transform.b) || 1 : 1;
-      const transformScaleY = transform ? Math.hypot(transform.c, transform.d) || 1 : 1;
-      const boxWidth = Math.max(Number.parseFloat(span.style.width) || bounds.width / (scale * transformScaleX), 1);
-      const boxHeight = Math.max(Number.parseFloat(span.style.height) || bounds.height / (scale * transformScaleY), 1);
-      const baseFontSize = Number.parseFloat(originalStyle.fontSize) || block.fontSize;
-      const colors = sampleColors(block.rect);
-
-      modified.push({
-        span,
-        text: span.textContent ?? "",
-        style: span.getAttribute("style"),
-        className: span.getAttribute("class"),
-        dir: span.getAttribute("dir"),
-        ariaLabel: span.getAttribute("aria-label"),
-        translation: block.translation,
-        baseFontSize,
-        boxWidth,
-        boxHeight,
+      const measureContext = document.createElement("canvas").getContext("2d");
+      const visualLines: Array<{ rect: OverlayRect; spans: HTMLSpanElement[]; centerY: number }> = [];
+      const candidates = matchingSpans.map((candidate) => {
+        const bounds = candidate.getBoundingClientRect();
+        const rect = pageBox
+          ? {
+              left: (bounds.left - pageBox.left) / scale,
+              top: (bounds.top - pageBox.top) / scale,
+              width: bounds.width / scale,
+              height: bounds.height / scale,
+            }
+          : block.rect;
+        return { candidate, rect, centerY: rect.top + rect.height / 2 };
+      }).sort((a, b) => a.centerY - b.centerY || a.rect.left - b.rect.left);
+      for (const item of candidates) {
+        const row = visualLines.find((line) =>
+          Math.abs(line.centerY - item.centerY) <= Math.max(2, Math.min(line.rect.height, item.rect.height) * 0.35),
+        );
+        if (row) {
+          row.spans.push(item.candidate);
+          const right = Math.max(row.rect.left + row.rect.width, item.rect.left + item.rect.width);
+          const bottom = Math.max(row.rect.top + row.rect.height, item.rect.top + item.rect.height);
+          row.rect = {
+            left: Math.min(row.rect.left, item.rect.left),
+            top: Math.min(row.rect.top, item.rect.top),
+            width: right - Math.min(row.rect.left, item.rect.left),
+            height: bottom - Math.min(row.rect.top, item.rect.top),
+          };
+        } else {
+          visualLines.push({ rect: item.rect, spans: [item.candidate], centerY: item.centerY });
+        }
+      }
+      visualLines.sort((a, b) => a.rect.top - b.rect.top);
+      const words = block.translation.trim().split(/\s+/u).filter(Boolean);
+      const totalWordLength = words.reduce((sum, word) => sum + word.length, 0);
+      const totalLineWidth = visualLines.reduce((sum, line) => sum + Math.max(line.rect.width, 1), 0);
+      let wordIndex = 0;
+      const translationLines = visualLines.map((line, lineIndex) => {
+        if (lineIndex === visualLines.length - 1) return words.slice(wordIndex).join(" ");
+        const targetCharacters = totalWordLength * (Math.max(line.rect.width, 1) / totalLineWidth);
+        const lineWords: string[] = [];
+        let lineCharacters = 0;
+        const wordsToReserve = visualLines.length - lineIndex - 1;
+        while (wordIndex < words.length - wordsToReserve && (lineCharacters < targetCharacters || !lineWords.length)) {
+          const word = words[wordIndex++];
+          lineWords.push(word);
+          lineCharacters += word.length;
+        }
+        return lineWords.join(" ");
       });
-      span.classList.add("translated-inline");
-      span.setAttribute("dir", "auto");
-      span.setAttribute("aria-label", block.translation);
-      span.style.boxSizing = "border-box";
-      span.style.width = `${boxWidth}px`;
-      span.style.height = `${boxHeight}px`;
-      span.style.overflow = "hidden";
-      span.style.whiteSpace = "pre";
-      span.style.fontFamily = "Vazirmatn, sans-serif";
-      span.style.backgroundColor = colors.background;
-      span.style.color = colors.foreground;
-      span.textContent = block.translation;
-      const fittedSize = fitTranslationFontSize(span, block.translation, baseFontSize, boxWidth, boxHeight);
-      shrinkTranslationToBox(span, fittedSize);
+
+      for (const [lineIndex, line] of visualLines.entries()) {
+        const lineWords = (translationLines[lineIndex] ?? "").split(/\s+/u).filter(Boolean);
+        const orderedSpans = line.spans
+          .filter((candidate) => !used.has(candidate))
+          .sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left);
+        const totalSpanWidth = orderedSpans.reduce((sum, candidate) => sum + Math.max(candidate.getBoundingClientRect().width / scale, 1), 0);
+        let lineWordIndex = 0;
+        const spanTexts = orderedSpans.map((candidate, spanIndex) => {
+          if (spanIndex === orderedSpans.length - 1) return lineWords.slice(lineWordIndex).join(" ");
+          const candidateWidth = Math.max(candidate.getBoundingClientRect().width / scale, 1);
+          const targetCharacters = lineWords.join("").length * (candidateWidth / totalSpanWidth);
+          const chunk: string[] = [];
+          let chunkCharacters = 0;
+          const wordsToReserve = orderedSpans.length - spanIndex - 1;
+          while (lineWordIndex < lineWords.length - wordsToReserve && (chunkCharacters < targetCharacters || !chunk.length)) {
+            const word = lineWords[lineWordIndex++];
+            chunk.push(word);
+            chunkCharacters += word.length;
+          }
+          return chunk.join(" ");
+        });
+
+        for (const [spanIndex, candidate] of orderedSpans.entries()) {
+          used.add(candidate);
+          const lineText = spanTexts[spanIndex];
+          const bounds = candidate.getBoundingClientRect();
+          const availableWidth = Math.max(bounds.width / scale, 1);
+          const computed = getComputedStyle(candidate);
+          const lineFontSize = Number.parseFloat(computed.fontSize) || block.fontSize;
+          let fittedFontSize = lineFontSize;
+          if (measureContext && lineText) {
+            measureContext.font = `${lineFontSize}px Vazirmatn, sans-serif`;
+            const measuredWidth = measureContext.measureText(lineText).width;
+            if (measuredWidth > availableWidth && measuredWidth > 0) {
+              fittedFontSize = Math.max(1, lineFontSize * (availableWidth / measuredWidth));
+            }
+          }
+          const colors = sampleColors({
+            left: (bounds.left - (pageBox?.left ?? 0)) / scale,
+            top: (bounds.top - (pageBox?.top ?? 0)) / scale,
+            width: availableWidth,
+            height: bounds.height / scale,
+          });
+          const text = candidate.textContent ?? "";
+          modified.push({
+            span: candidate,
+            text,
+            style: candidate.getAttribute("style"),
+            className: candidate.getAttribute("class"),
+            dir: candidate.getAttribute("dir"),
+            ariaLabel: candidate.getAttribute("aria-label"),
+            translation: lineText,
+            baseFontSize: lineFontSize,
+            boxWidth: availableWidth,
+            boxHeight: bounds.height / scale,
+          });
+          candidate.classList.add("translated-inline");
+          candidate.setAttribute("dir", "auto");
+          candidate.setAttribute("aria-label", lineText || " ");
+          const scaleX = Number.parseFloat(computed.getPropertyValue("--scale-x")) || 1;
+          candidate.style.boxSizing = "border-box";
+          candidate.style.display = "block";
+          candidate.style.width = `${Math.max(bounds.width / scale / scaleX, 1)}px`;
+          candidate.style.height = `${Math.max(bounds.height / scale, 1)}px`;
+          candidate.style.fontSize = `${fittedFontSize}px`;
+          candidate.style.fontFamily = "Vazirmatn, sans-serif";
+          candidate.style.fontWeight = "400";
+          candidate.style.fontStyle = "normal";
+          candidate.style.color = colors.foreground;
+          candidate.style.backgroundColor = colors.background;
+          candidate.style.whiteSpace = "nowrap";
+          candidate.style.textAlign = "left";
+          candidate.style.overflow = "hidden";
+          candidate.style.overflowWrap = "normal";
+          candidate.style.lineHeight = "1.1";
+          candidate.style.zIndex = "2";
+          candidate.textContent = lineText;
+        }
+      }
     }
 
-    let active = true;
-    const refitTranslatedSpans = () => {
-      if (!active) return;
-      for (const item of modified) {
-        const fittedSize = fitTranslationFontSize(
-          item.span,
-          item.translation,
-          item.baseFontSize,
-          item.boxWidth,
-          item.boxHeight,
-        );
-        shrinkTranslationToBox(item.span, fittedSize);
-      }
-    };
-    void document.fonts.load("12px Vazirmatn").then(() => {
-      requestAnimationFrame(refitTranslatedSpans);
-    }).catch(() => undefined);
-
     return () => {
-      active = false;
       for (const item of modified) {
         item.span.textContent = item.text;
         if (item.style === null) item.span.removeAttribute("style");
@@ -554,8 +614,17 @@ export function PdfViewer({
       onSelectionRef.current(null);
       return;
     }
-    const text = sel.toString().replace(/\s+/g, " ").trim();
-    if (!text) {
+  const selectedText = sel.toString().replace(/\s+/g, " ").trim();
+  const anchorElement = anchor instanceof Element ? anchor : anchor.parentElement;
+  const translatedBlock = anchorElement?.closest<HTMLElement>(".translated-inline");
+  const translatedText = translatedBlock?.getAttribute("aria-label")?.trim();
+  const selectionMatchesTranslation = Boolean(
+    translatedBlock &&
+      selectedText.replace(/\s/gu, "") ===
+        (translatedBlock.textContent ?? "").replace(/\s/gu, ""),
+  );
+  const text = selectionMatchesTranslation && translatedText ? translatedText : selectedText;
+  if (!text) {
       onSelectionRef.current(null);
       return;
     }

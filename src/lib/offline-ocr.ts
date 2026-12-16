@@ -49,6 +49,53 @@ export type OfflineOcrItem = {
   parts: OfflineOcrPart[];
 };
 
+export type OfflineLayoutRegion = {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+};
+
+export async function segmentPdfPage(source: string | ArrayBuffer, pageNumber: number, pageWidth: number, pageHeight: number) {
+  const model = await getOcrModel();
+  const parser = LiteParse.withOcriaNano({
+    ocrEnabled: false,
+    outputFormat: "json",
+    extractBlocks: true,
+    quiet: true,
+  }, model);
+  try {
+    const pdfBytes = source instanceof ArrayBuffer
+      ? new Uint8Array(source)
+      : new Uint8Array(await (await fetch(source)).arrayBuffer());
+    const result = await parser.parse(pdfBytes);
+    const parsedPage = result.pages[pageNumber - 1];
+    if (!parsedPage) return [] as OfflineLayoutRegion[];
+
+    const scaleX = pageWidth / Math.max(parsedPage.width, 1);
+    const scaleY = pageHeight / Math.max(parsedPage.height, 1);
+    const blocks = (parsedPage as typeof parsedPage & {
+      blocks?: Array<{ kind?: unknown; bbox?: unknown; x?: unknown; y?: unknown; width?: unknown; height?: unknown }>;
+    }).blocks ?? [];
+    return blocks.flatMap((block) => {
+      if (["figure", "image", "picture", "rule", "table"].includes(String(block.kind).toLowerCase())) return [];
+      const bboxValue = block.bbox;
+      const bboxArray = Array.isArray(bboxValue) ? bboxValue : null;
+      const bounds = bboxValue && typeof bboxValue === "object" && !bboxArray
+        ? bboxValue as { x?: unknown; y?: unknown; width?: unknown; height?: unknown; left?: unknown; top?: unknown; w?: unknown; h?: unknown }
+        : block as { x?: unknown; y?: unknown; width?: unknown; height?: unknown; left?: unknown; top?: unknown; w?: unknown; h?: unknown };
+      const x = Number(bboxArray?.[0] ?? bounds.x ?? bounds.left);
+      const y = Number(bboxArray?.[1] ?? bounds.y ?? bounds.top);
+      const width = Number(bboxArray?.[2] ?? bounds.width ?? bounds.w);
+      const height = Number(bboxArray?.[3] ?? bounds.height ?? bounds.h);
+      if (![x, y, width, height].every(Number.isFinite) || width <= 0 || height <= 0) return [];
+      return [{ left: x * scaleX, top: y * scaleY, width: width * scaleX, height: height * scaleY }];
+    });
+  } finally {
+    parser.free();
+  }
+}
+
 export async function recognizePageImage(dataUrl: string, pageWidth: number, pageHeight: number) {
   const model = await getOcrModel();
   const parser = LiteParse.withOcriaNano({

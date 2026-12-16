@@ -45,7 +45,11 @@ function startOfflineHelper() {
     command = process.env.PYTHON || (process.platform === "win32" ? "python" : "python3");
     args = [path.join(__dirname, "offline-translate", "helper.py"), "--models", modelsDir];
   }
-  const child = spawn(command, args, { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+  const child = spawn(command, args, {
+    stdio: ["pipe", "pipe", "pipe"],
+    windowsHide: true,
+    env: { ...process.env, PYTHONIOENCODING: "utf-8" },
+  });
   const lines = readline.createInterface({ input: child.stdout });
   lines.on("line", (line) => {
     let message;

@@ -39,6 +39,7 @@ import {
   useSettings,
 } from "@/lib/store";
 import { translateBatchText, translateText } from "@/lib/translate";
+import { segmentPdfPage } from "@/lib/offline-ocr";
 import { recognizePageImage } from "@/lib/offline-ocr";
 import { isDesktopApp } from "@/lib/desktop-translation";
 import { cn } from "@/lib/utils";
@@ -51,33 +52,40 @@ import {
   type TextBlock,
 } from "./pdf-viewer";
 
-function distributeTranslationAcrossLines<T extends { text: string }>(
-  translation: string,
-  lines: T[],
-) {
-  if (!lines.length) return [];
+function groupTextBlocksByLayout(blocks: TextBlock[], regions: Array<{ left: number; top: number; width: number; height: number }>, pageNumber: number) {
+  const groups = new Map<number, TextBlock[]>();
+  const unassigned: TextBlock[] = [];
 
-  const words = translation.trim().split(/\s+/).filter(Boolean);
-  const weights = lines.map((line) => Math.max(line.text.trim().length, 1));
-  const totalWeight = weights.reduce((sum, weight) => sum + weight, 0);
-  const idealCounts = weights.map((weight) => (weight / totalWeight) * words.length);
-  const counts = idealCounts.map(Math.floor);
-  const remainingWords = words.length - counts.reduce((sum, count) => sum + count, 0);
-
-  const remainderOrder = idealCounts
-    .map((ideal, index) => ({ index, fraction: ideal - counts[index], weight: weights[index] }))
-    .sort((left, right) => right.fraction - left.fraction || right.weight - left.weight || left.index - right.index);
-
-  for (let index = 0; index < remainingWords; index += 1) {
-    counts[remainderOrder[index % remainderOrder.length].index] += 1;
+  for (const block of blocks) {
+    const centerX = block.rect.left + block.rect.width / 2;
+    const centerY = block.rect.top + block.rect.height / 2;
+    const regionIndex = regions.findIndex((region) =>
+      centerX >= region.left && centerX <= region.left + region.width &&
+      centerY >= region.top && centerY <= region.top + region.height,
+    );
+    if (regionIndex < 0) unassigned.push(block);
+    else groups.set(regionIndex, [...(groups.get(regionIndex) ?? []), block]);
   }
 
-  let wordIndex = 0;
-  return lines.map((line, index) => {
-    const lineTranslation = words.slice(wordIndex, wordIndex + counts[index]).join(" ");
-    wordIndex += counts[index];
-    return { ...line, translation: lineTranslation };
+  const merged = [...groups.entries()].map(([regionIndex, group]) => {
+    const left = Math.min(...group.map((block) => block.rect.left));
+    const top = Math.min(...group.map((block) => block.rect.top));
+    const right = Math.max(...group.map((block) => block.rect.left + block.rect.width));
+    const bottom = Math.max(...group.map((block) => block.rect.top + block.rect.height));
+    const isRtl = group.some((block) => /[\u0590-\u08ff]/u.test(block.text));
+    const ordered = [...group].sort((a, b) => {
+      const verticalDifference = a.rect.top - b.rect.top;
+      return Math.abs(verticalDifference) > 4 ? verticalDifference : isRtl ? b.rect.left - a.rect.left : a.rect.left - b.rect.left;
+    });
+    return {
+      ...ordered[0],
+      text: ordered.map((block) => block.text).join(" ").replace(/\s+/g, " ").trim(),
+      rect: { left, top, width: right - left, height: bottom - top },
+      parts: ordered.flatMap((block) => block.parts?.length ? block.parts : [{ text: block.text, rect: block.rect, fontSize: block.fontSize }]),
+      paragraphSignature: `layout-${pageNumber}-${regionIndex}`,
+    };
   });
+  return [...merged, ...unassigned].sort((a, b) => a.rect.top - b.rect.top || a.rect.left - b.rect.left);
 }
 
 function BookmarkTree({ items, onSelect }: { items: PdfBookmark[]; onSelect: (page: number) => void }) {
@@ -398,17 +406,11 @@ function ReaderShell() {
           return translation.replace(/[\r\n]+/g, " ").replace(/\s+/g, " ").trim();
         });
       }
-      const results = blocks.flatMap((block, index) => {
-        const lines = block.parts ?? [{ text: block.text, rect: block.rect, fontSize: block.fontSize }];
-        return distributeTranslationAcrossLines(paragraphTranslations[index], lines).map((line) => ({
-          ...block,
-          text: line.text,
-          rect: line.rect,
-          fontSize: line.fontSize ?? block.fontSize,
-          translation: line.translation,
-          parts: undefined,
-        }));
-      });
+      const results = blocks.map((block, index) => ({
+        ...block,
+        translation: paragraphTranslations[index],
+        parts: undefined,
+      }));
       const fullPageTranslation = paragraphTranslations.join("\n\n");
       const fullPageSource = blocks.map((block) => block.text).join("\n\n");
       setTranslatedBlocks(results);
@@ -423,6 +425,7 @@ function ReaderShell() {
       setPageTranslating(false);
     }
   }, [addHistory, pageBlocks, pageTranslating, sourceLang, targetLang, translatedBlocks, translationEngine, translateWithSelectedEngine]);
+
 
   const runPageOcr = useCallback(async () => {
     const requestedPage = page;
@@ -646,9 +649,9 @@ function ReaderShell() {
           <Button
             variant="ghost"
             size="icon-sm"
-            aria-label={ocrRunning ? "Recognizing page text" : "Run OCR on this page"}
+            aria-label={ocrRunning ? "Detecting paragraph layout" : "Group text by paragraph layout"}
             aria-busy={ocrRunning}
-            title={ocrRunning ? "Recognizing page text" : "Run OCR on this page"}
+            title={ocrRunning ? "Detecting paragraph layout" : "Group text by paragraph layout"}
             disabled={ocrRunning || !pageImage || pageImagePage !== page}
             onClick={() => void runPageOcr()}
           >
@@ -721,7 +724,7 @@ function ReaderShell() {
       </div>
       <div className="reader-mobile-dock fixed inset-x-2 bottom-2 z-40 flex items-center gap-1 rounded-2xl border border-white/15 bg-[var(--header)]/90 p-1.5 text-white shadow-[var(--shadow-float)] backdrop-blur-2xl sm:hidden" dir="ltr">
 
-        <Button className="min-w-0 flex-1" variant="ghost" size="icon-sm" aria-label={ocrRunning ? "Recognizing page text" : "Run OCR on this page"} aria-busy={ocrRunning} title={ocrRunning ? "Recognizing page text" : "Run OCR on this page"} disabled={ocrRunning || !pageImage || pageImagePage !== page} onClick={() => void runPageOcr()}>{ocrRunning ? <LoaderCircle className="size-4 animate-spin" /> : <ScanText className="size-4" />}</Button>
+        <Button className="min-w-0 flex-1" variant="ghost" size="icon-sm" aria-label={ocrRunning ? "Detecting paragraph layout" : "Group text by paragraph layout"} aria-busy={ocrRunning} title={ocrRunning ? "Detecting paragraph layout" : "Group text by paragraph layout"} disabled={ocrRunning || !pageImage || pageImagePage !== page} onClick={() => void runPageOcr()}>{ocrRunning ? <LoaderCircle className="size-4 animate-spin" /> : <ScanText className="size-4" />}</Button>
   <Button className="min-w-0 flex-1" variant="ghost" size="icon-sm" aria-label={translatedBlocks ? "Restore original" : "Translate page"} disabled={pageTranslating || (!translatedBlocks && !pageBlocks.length)} onClick={() => void translateWholePage()}>{pageTranslating ? <LoaderCircle className="size-4 animate-spin" /> : translatedPageText ? <RotateCcw className="size-4" /> : <Languages className="size-4" />}</Button>
         <Button className="min-w-0 flex-1" variant="ghost" size="icon-sm" aria-label="Read whole page" disabled={loading || !(translatedPageText?.trim() || pageBlocks.length || pageText.trim())} onClick={() => speakText((translatedPageText && translatedPageText.trim()) || pageBlocks.map((block) => block.text).join("\\n\\n") || pageText, "Whole page", translatedPageText ? targetLang : sourceLang)}><Volume2 className="size-4" /></Button>
         <Button className="min-w-0 flex-1" variant="ghost" size="icon-sm" aria-label="Open another PDF" onClick={() => fileRef.current?.click()}><FileUp className="size-4" /></Button>
@@ -1100,10 +1103,10 @@ function SettingsDialog({
                 <h3 className="text-xs font-medium text-muted">Automatic page actions</h3>
                 <div className="flex items-center justify-between gap-3 rounded-xl bg-bg px-3 py-3 shadow-[var(--shadow-border)]">
                   <div>
-                    <p className="text-sm font-medium">Auto OCR</p>
+                    <p className="text-sm font-medium">Auto paragraph grouping</p>
                     <p className="text-[11px] text-subtle">Recognize scanned pages when you open them.</p>
                   </div>
-                  <Switch checked={autoOcr} onCheckedChange={setAutoOcr} aria-label="Auto OCR" />
+                  <Switch checked={autoOcr} onCheckedChange={setAutoOcr} aria-label="Auto paragraph grouping" />
                 </div>
                 <div className="flex items-center justify-between gap-3 rounded-xl bg-bg px-3 py-3 shadow-[var(--shadow-border)]">
                   <div>
